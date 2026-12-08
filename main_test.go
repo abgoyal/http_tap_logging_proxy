@@ -295,6 +295,31 @@ func TestProxy_BasicGET(t *testing.T) {
 	}
 }
 
+// Behind another reverse proxy, the client's address must stay first in X-Forwarded-For: the proxy in front
+// sent it, and this hop appends its own peer instead of replacing the chain.
+func TestProxy_KeepsIncomingXForwardedFor(t *testing.T) {
+	var got string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = r.Header.Get("X-Forwarded-For")
+	}))
+	defer upstream.Close()
+
+	proxy := startTestProxy(t, upstream.URL)
+	defer proxy.Close()
+
+	req, _ := http.NewRequest("GET", proxy.URL()+"/", nil)
+	req.Header.Set("X-Forwarded-For", "203.0.113.7")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("GET failed: %v", err)
+	}
+	_ = resp.Body.Close()
+
+	if !strings.HasPrefix(got, "203.0.113.7, ") {
+		t.Errorf("X-Forwarded-For at the upstream = %q, want the client first and this hop's peer after it", got)
+	}
+}
+
 func TestProxy_BasicPOST(t *testing.T) {
 	upstream := newTestUpstream(t)
 	defer upstream.Close()

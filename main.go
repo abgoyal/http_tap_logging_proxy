@@ -2680,6 +2680,11 @@ func (p *Proxy) createReverseProxy() *httputil.ReverseProxy {
 		// Rewrite modifies the request (replaces deprecated Director)
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			pr.SetURL(p.upstreamURL)
+			// Rewrite drops the incoming X-Forwarded-For; keep the chain a proxy in front of us built, so the
+			// upstream still sees the original client first. SetXForwarded appends our peer to it.
+			if prior, ok := pr.In.Header["X-Forwarded-For"]; ok {
+				pr.Out.Header["X-Forwarded-For"] = append([]string(nil), prior...)
+			}
 			pr.SetXForwarded()
 			// Preserve original host header
 			if pr.Out.Header.Get("X-Forwarded-Host") == "" {
