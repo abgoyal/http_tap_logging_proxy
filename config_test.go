@@ -65,6 +65,13 @@ func TestLoadConfigFile(t *testing.T) {
 	}
 }
 
+func TestLoadConfigFile_UnknownKeyMessage(t *testing.T) {
+	_, err := loadConfigFile(writeConfig(t, t.TempDir(), "log_jsonl: x\nproxies:\n  - name: d\n    listen_htp: :1\n"))
+	if err == nil || !strings.Contains(err.Error(), `line 4: unknown key "listen_htp"`) {
+		t.Fatalf("got %v", err)
+	}
+}
+
 func TestLoadConfigFile_Errors(t *testing.T) {
 	proxy := "proxies:\n  - name: d\n    listen_http: :1\n    upstream: http://u\n"
 	for name, body := range map[string]string{

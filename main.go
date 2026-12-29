@@ -109,6 +109,7 @@ type Config struct {
 	PrintSystemd       bool
 	ServiceCmd         string
 	LogLevel           string
+	Check              bool // --check: check the configuration and exit
 	HealthPath         string
 	MetricsPath        string
 	ConfigFile         string // The file the config was read from (--config); its rules are applied again when it changes
@@ -822,6 +823,9 @@ func main() {
 	setupLogger(cfg.LogLevel)
 
 	// Handle special commands
+	if cfg.Check {
+		os.Exit(runCheck(cfg, os.Stdout))
+	}
 	if cfg.PrintSystemd {
 		printSystemdUnit()
 		return
@@ -987,6 +991,17 @@ func checkProxyConfig(pc *ProxyConfig) error {
 	if pc.ListenHTTP == "" && pc.ListenHTTPS == "" {
 		return fmt.Errorf("proxy config %q must have at least one of 'listen_http' or 'listen_https'", pc.Name)
 	}
+	if err := checkUpstream(pc.Upstream); err != nil {
+		return fmt.Errorf("proxy %q: upstream %w", pc.Name, err)
+	}
+	for _, addr := range []string{pc.ListenHTTP, pc.ListenHTTPS} {
+		if addr == "" {
+			continue
+		}
+		if err := checkListenAddr(addr); err != nil {
+			return fmt.Errorf("proxy %q: listen address %q: %w", pc.Name, addr, err)
+		}
+	}
 	if pc.BlockStatus != 0 && (pc.BlockStatus < 100 || pc.BlockStatus > 599) {
 		return fmt.Errorf("proxy %q: block_status %d is not an HTTP status", pc.Name, pc.BlockStatus)
 	}
@@ -1030,6 +1045,7 @@ func parseFlags() *Config {
 	// Health and metrics endpoints
 	flag.StringVar(&cfg.HealthPath, "health-path", "/_health", "Path for health check endpoint")
 	flag.StringVar(&cfg.MetricsPath, "metrics-path", "/_metrics", "Path for Prometheus metrics endpoint")
+	flag.BoolVar(&cfg.Check, "check", false, "Check the configuration (with --config: the file) without starting, and exit: 0 if it would run")
 	flag.StringVar(&cfg.ConfigFile, "config", "", "YAML config file, in place of the other flags; its rules are applied again whenever it changes")
 
 	flag.Parse()
@@ -1049,9 +1065,13 @@ func parseFlags() *Config {
 	}
 
 	// A service command or a unit file may come without proxies (--service stop); proxies given are checked.
-	if len(cfg.Proxies) > 0 || (cfg.ServiceCmd == "" && !cfg.PrintSystemd) {
+	if len(cfg.Proxies) > 0 || (cfg.ServiceCmd == "" && !cfg.PrintSystemd) || cfg.Check {
 		if err := validateConfig(cfg); err != nil {
-			slog.Error("invalid configuration", "error", err)
+			if cfg.Check {
+				fmt.Printf("config NOT OK: flags\n  %v\n", err)
+			} else {
+				slog.Error("invalid configuration", "error", err)
+			}
 			os.Exit(1)
 		}
 	}
@@ -1082,7 +1102,7 @@ func parseFlags() *Config {
 // configFromFile is the config --config names. Only flags that are about running it may come with it, so there is
 // never a question of which of two settings is in force.
 func configFromFile(flags *Config) *Config {
-	allowed := map[string]bool{"config": true, "service": true, "print-systemd": true, "log-level": true}
+	allowed := map[string]bool{"config": true, "check": true, "service": true, "print-systemd": true, "log-level": true}
 	var extra []string
 	logLevelSet := false
 	flag.Visit(func(f *flag.Flag) {
@@ -1101,10 +1121,14 @@ func configFromFile(flags *Config) *Config {
 	}
 	c, err := loadConfigFile(flags.ConfigFile)
 	if err != nil {
-		slog.Error("invalid config file", "file", flags.ConfigFile, "error", err)
+		if flags.Check {
+			fmt.Printf("config NOT OK: %s\n  %v\n", flags.ConfigFile, err)
+		} else {
+			slog.Error("invalid config file", "file", flags.ConfigFile, "error", err)
+		}
 		os.Exit(1)
 	}
-	c.ServiceCmd, c.PrintSystemd = flags.ServiceCmd, flags.PrintSystemd
+	c.ServiceCmd, c.PrintSystemd, c.Check = flags.ServiceCmd, flags.PrintSystemd, flags.Check
 	if logLevelSet {
 		c.LogLevel = flags.LogLevel
 	}
@@ -1141,6 +1165,14 @@ func validateConfig(c *Config) error {
 	}
 	if !hasLogConfig {
 		return errors.New("a JSONL or SQLite log is required (global or per proxy)")
+	}
+	if (c.CertFile == "") != (c.KeyFile == "") {
+		return errCertWithoutKey
+	}
+	if c.ListenAdmin != "" {
+		if err := checkListenAddr(c.ListenAdmin); err != nil {
+			return fmt.Errorf("listen_admin %q: %w", c.ListenAdmin, err)
+		}
 	}
 	return nil
 }

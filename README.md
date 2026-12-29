@@ -134,6 +134,14 @@ proxies:
         - '(?i)SN=ABC1234567&table=ATTLOG'
 ```
 
+**Checking a file before using it.** `--check` reads the configuration, from `--config` or from the flags, checks it, and exits without starting anything: 0 and a summary of each proxy if it would run, 1 and every problem found if not. It checks what a start reads without binding or connecting: the file exists and parses, with no unknown key; every pattern compiles; names, listen addresses and upstream URLs are well formed, with no port used twice; certificate and key files can be read; and each log can be created where it goes (its nearest existing directory takes a new file). Run it before installing a service or editing the file of a running one:
+
+```
+$ http-tap-proxy --config tap.yml --check
+config OK: /etc/tap/tap.yml
+  proxy devices: 127.0.0.1:9083 -> http://127.0.0.1:9082, 1 rules, logs [/var/log/tap/devices.db]
+```
+
 Write patterns in single quotes: YAML then keeps every backslash as it is, and only a single quote itself is written twice (`''`).
 
 **Changing it while it runs.** The file is checked every 2 seconds. When it changes, every proxy's `rules` and `block_status` are applied at once; each request is judged, for blocking and for logging, by the rules in force when it arrived. Nothing is restarted and no connection is dropped. Any other change (a listen address, an upstream, a log path, a proxy added or removed) is not applied: it is logged as needing a restart and shown in `/_rules` until then. A file with a mistake (an unknown key or rule kind, a bad pattern) is refused whole: at start the proxy does not start; later the rules in force stay, and the error is logged and shown in `/_rules`. So is a file that goes missing.
@@ -148,6 +156,7 @@ Write patterns in single quotes: YAML then keeps every backslash as it is, and o
 | `--retention` | `10` | Number of rotated files to keep; -1 for unlimited (when S3 not configured) |
 | `--max-body-size` | `100MB` | Max request/response body to capture |
 | `--config` | | YAML config file, in place of the other flags (see Config File) |
+| `--check` | | Check the configuration without starting, and exit: 0 if it would run (see Config File) |
 
 ### TLS
 

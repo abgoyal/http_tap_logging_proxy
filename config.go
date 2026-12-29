@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"os"
 	"reflect"
+	"regexp"
 	"sync"
 	"time"
 
@@ -17,6 +18,9 @@ import (
 // The config file (--config) holds what the flags hold, for setups too big for a command line. It is read again
 // whenever it changes: the proxies' rules are applied at once; any other change is reported as needing a restart
 // and not applied, so a running proxy never changes its listeners, upstream or logs under its clients.
+
+// unknownKeyRe finds the YAML decoder's wording for a key the layout lacks, which names Go types.
+var unknownKeyRe = regexp.MustCompile(`field (\S+) not found in type main\.\w+`)
 
 // configPollInterval is how often the config file is checked for a change.
 const configPollInterval = 2 * time.Second
@@ -76,7 +80,7 @@ func loadConfigFile(path string) (*Config, error) {
 	dec := yaml.NewDecoder(bytes.NewReader(data))
 	dec.KnownFields(true)
 	if err := dec.Decode(&fc); err != nil && !errors.Is(err, io.EOF) {
-		return nil, err
+		return nil, errors.New(unknownKeyRe.ReplaceAllString(err.Error(), `unknown key "$1"`))
 	}
 
 	c := &Config{

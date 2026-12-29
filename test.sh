@@ -419,6 +419,13 @@ $1
 YML
 }
 write_config ""
+if $PROXY_BIN --config "$TEST_DIR/tap.yml" --check > /dev/null && \
+   ! $PROXY_BIN --config "$TEST_DIR/no-such.yml" --check > /dev/null; then
+    log_info "  PASS: --check passes the config file and fails a missing one"
+else
+    log_error "  FAIL: --check"
+    exit 1
+fi
 $PROXY_BIN --config "$TEST_DIR/tap.yml" > "$TEST_DIR/proxy7b.log" 2>&1 &
 PROXY_PID=$!
 sleep 2
