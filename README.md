@@ -52,6 +52,13 @@ go build -o http-tap-proxy .
 ./http-tap-proxy \
   --proxy "name=api,listen_http=:8080,upstream=http://localhost:5000,log_jsonl=./requests.jsonl,exclude_path=^/health"
 
+# Log only requests whose query matches, and refuse one client's uploads
+./http-tap-proxy \
+  --proxy "name=devices,listen_http=:8080,upstream=http://localhost:5000,log_sqlite=./logs/,include_uri=table=BIODATA,block_uri=SN=ABC123&table=ATTLOG"
+
+# Everything from a config file, whose rules can be changed while it runs (see Config File)
+./http-tap-proxy --config ./tap.yml
+
 # Multiple proxies (multi-upstream)
 ./http-tap-proxy \
   --proxy "name=api,listen_http=:8080,upstream=http://api-backend:5000,log_jsonl=./logs/api.jsonl" \
@@ -80,6 +87,10 @@ Each `--proxy` flag defines one proxy instance with comma-separated key=value pa
 | `log_sqlite` | | SQLite database path (or directory ending with `/`) |
 | `include_path` | | Regex for paths to log (whitelist mode, can be repeated) |
 | `exclude_path` | | Regex for paths to exclude (blacklist mode, can be repeated) |
+| `include_uri` | | As `include_path`, matched against the path and query (`/a/b?x=1`) |
+| `exclude_uri` | | As `exclude_path`, matched against the path and query |
+| `block_uri` | | Regex for path and query the proxy answers itself with `block_status`, without forwarding (can be repeated) |
+| `block_status` | | Status a blocked request gets (default `503`) |
 
 \* At least one of `listen_http` or `listen_https` is required.
 
@@ -90,7 +101,42 @@ Each `--proxy` flag defines one proxy instance with comma-separated key=value pa
 --proxy "name=api,...,exclude_path=^/health,exclude_path=^/ready,exclude_path=^/metrics"
 ```
 
-**Note:** Values cannot contain commas since comma is the delimiter. Use `|` for regex alternation (e.g., `exclude_path=^/(health|ready)`).
+**Note:** Values cannot contain commas since comma is the delimiter. Use `|` for regex alternation (e.g., `exclude_path=^/(health|ready)`), or use the config file, where a pattern may hold anything.
+
+**Which requests are logged:** with any `include_path` or `include_uri`, a request must match one of them; then it must match no `exclude_path` or `exclude_uri`. A blocked request is not forwarded and not logged; it is counted in `http_tap_proxy_requests_blocked_total`.
+
+### Config File
+
+`--config <file>` reads the configuration from a YAML file instead of the flags: everything the flags set, for setups too big for a command line. The flags keep working as before; a run uses one or the other. With `--config`, only `--service`, `--print-systemd` and `--log-level` may be given too. Any key the file does not set takes the flag's default; an unknown key is an error.
+
+```yaml
+listen_admin: 127.0.0.1:9090
+log_sqlite: /var/log/tap/          # global log path (directory: one file per proxy)
+rotate_interval: 24h
+retention: -1                      # keep every rotated file
+# also: log_jsonl, rotate_size, max_body_size, cert, key, auto_cert,
+#       insecure_skip_verify, log_level, health_path, metrics_path,
+#       s3: {bucket, prefix, endpoint}
+
+proxies:
+  - name: devices                  # as in --proxy: name, listen_http, listen_https,
+    listen_http: :8080             #   upstream, log_jsonl, log_sqlite, block_status
+    upstream: http://localhost:5000
+    block_status: 503
+    rules:
+      include_path: []             # log only paths matching one of these
+      exclude_path: ['^/health']   # never log paths matching these
+      include_uri:                 # as include_path, on the path and query
+        - '(?i)^/iclock/cdata\.aspx\?.*table=BIODATA'
+      exclude_uri:                 # as exclude_path, on the path and query
+        - '(?i)^/iclock/getrequest'
+      block_uri:                   # answer with block_status, do not forward
+        - '(?i)SN=ABC1234567&table=ATTLOG'
+```
+
+Write patterns in single quotes: YAML then keeps every backslash as it is, and only a single quote itself is written twice (`''`).
+
+**Changing it while it runs.** The file is checked every 2 seconds. When it changes, every proxy's `rules` and `block_status` are applied at once; each request is judged, for blocking and for logging, by the rules in force when it arrived. Nothing is restarted and no connection is dropped. Any other change (a listen address, an upstream, a log path, a proxy added or removed) is not applied: it is logged as needing a restart and shown in `/_rules` until then. A file with a mistake (an unknown key or rule kind, a bad pattern) is refused whole: at start the proxy does not start; later the rules in force stay, and the error is logged and shown in `/_rules`. So is a file that goes missing.
 
 ### Global Options
 
@@ -101,6 +147,7 @@ Each `--proxy` flag defines one proxy instance with comma-separated key=value pa
 | `--rotate-interval` | `1h` | Rotate at interval |
 | `--retention` | `10` | Number of rotated files to keep; -1 for unlimited (when S3 not configured) |
 | `--max-body-size` | `100MB` | Max request/response body to capture |
+| `--config` | | YAML config file, in place of the other flags (see Config File) |
 
 ### TLS
 
@@ -222,6 +269,12 @@ When `--listen-admin` is configured:
 {"status": "healthy", "version": "1.0.0", "uptime": "1h30m", "proxies": 2}
 ```
 
+**Rules** (`/_rules`): the rules in force per proxy and, with `--config`, the file's state: when its rules were last applied, whether a change waits for a restart, and why the newest version was refused, if it was:
+```json
+{"config": {"path": "/etc/tap/tap.yml", "loaded_at": "2026-12-28T16:53:59+05:30", "restart_needed": false},
+ "proxies": {"devices": {"block_status": 503, "rules": [{"kind": "block_uri", "pattern": "SN=ABC1234567&table=ATTLOG"}]}}}
+```
+
 **Metrics** (`/_metrics`):
 
 All metrics include a `route` label for per-proxy breakdown:
@@ -244,12 +297,16 @@ http_tap_proxy_upstream_latency_avg_microseconds{route="api"} 1234.56
 http_tap_proxy_upstream_latency_avg_microseconds{route="web"} 2345.67
 http_tap_proxy_log_errors_total{route="api"} 0
 http_tap_proxy_log_errors_total{route="web"} 0
+http_tap_proxy_requests_blocked_total{route="api"} 0
+http_tap_proxy_requests_blocked_total{route="web"} 0
 http_tap_proxy_uptime_seconds 5400.00
 ```
 
 To aggregate across routes in Prometheus: `sum(http_tap_proxy_requests_total)`
 
 ## Service Installation
+
+The service runs with every flag the install command was given, as given; with `--config`, it reads that file (its path is made absolute), and later edits to it apply as described in Config File. Use absolute paths for logs and certificates: a service does not start in the directory the install ran from.
 
 ### Linux (systemd)
 
@@ -266,7 +323,12 @@ systemctl enable --now http-tap-proxy
 ```cmd
 http-tap-proxy.exe --proxy "name=api,listen_http=:8080,upstream=http://localhost:5000,log_jsonl=C:\logs\proxy.jsonl" --service install
 http-tap-proxy.exe --service start
+
+rem or, with a config file
+http-tap-proxy.exe --config C:\tap\tap.yml --service install
 ```
+
+The Windows service starts with Windows and is restarted by the service manager if it stops on a failure (after 5 s, 5 s, then 30 s; the count resets after a day).
 
 ## Testing
 

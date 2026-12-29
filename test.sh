@@ -52,8 +52,8 @@ $PROXY_BIN --help > /dev/null 2>&1 && log_info "  PASS: Help works" || { log_err
 
 # Test 2: Systemd unit generation
 log_info "Test 2: Testing systemd unit generation..."
-$PROXY_BIN --proxy "name=api,listen_http=:8080,upstream=http://localhost:5000,log_jsonl=/var/log/test.jsonl" --print-systemd > "$TEST_DIR/systemd.unit"
-if grep -q "ExecStart=" "$TEST_DIR/systemd.unit" && grep -q "WantedBy=multi-user.target" "$TEST_DIR/systemd.unit"; then
+$PROXY_BIN --proxy "name=api,listen_http=:8080,upstream=http://localhost:5000,log_jsonl=/var/log/test.jsonl" --retention -1 --print-systemd > "$TEST_DIR/systemd.unit"
+if grep -q "ExecStart=.* --retention -1" "$TEST_DIR/systemd.unit" && grep -q "WantedBy=multi-user.target" "$TEST_DIR/systemd.unit"; then
     log_info "  PASS: Systemd unit generated correctly"
 else
     log_error "  FAIL: Systemd unit missing expected content"
@@ -396,6 +396,63 @@ if [ "$EXCLUDE_COUNT" -eq 1 ]; then
     log_info "  PASS: Exclude filter works (logged $EXCLUDE_COUNT of 2 requests)"
 else
     log_error "  FAIL: Exclude filter expected 1 entry, got $EXCLUDE_COUNT"
+    exit 1
+fi
+
+kill $PROXY_PID 2>/dev/null || true
+wait $PROXY_PID 2>/dev/null || true
+sleep 1
+
+# Test 14b: Config file, query filtering, blocking, and rules changed while running
+log_info "Test 14b: Testing --config with include_uri and block_uri reloaded live..."
+write_config() {
+    cat > "$TEST_DIR/tap.yml" <<YML
+listen_admin: :$ADMIN_PORT
+proxies:
+  - name: rules
+    listen_http: :$PROXY_HTTP_PORT
+    upstream: http://127.0.0.1:$UPSTREAM_PORT
+    log_jsonl: $TEST_DIR/filter_uri.jsonl
+    rules:
+      include_uri: ['table=KEEP']
+$1
+YML
+}
+write_config ""
+$PROXY_BIN --config "$TEST_DIR/tap.yml" > "$TEST_DIR/proxy7b.log" 2>&1 &
+PROXY_PID=$!
+sleep 2
+
+# Only the request whose query matches include_uri is logged
+curl -s "http://127.0.0.1:$PROXY_HTTP_PORT/data?table=KEEP" > /dev/null
+curl -s "http://127.0.0.1:$PROXY_HTTP_PORT/data?table=DROP" > /dev/null
+sleep 1
+URI_COUNT=$(wc -l < "$TEST_DIR/filter_uri.jsonl" 2>/dev/null || echo "0")
+if [ "$URI_COUNT" -eq 1 ]; then
+    log_info "  PASS: include_uri from the config file works (logged $URI_COUNT of 2 requests)"
+else
+    log_error "  FAIL: include_uri expected 1 entry, got $URI_COUNT"
+    exit 1
+fi
+
+# A block added to the config file applies without a restart, and goes again when removed
+write_config "      block_uri: ['^/data\\?.*SN=X1']"
+sleep 3
+BLOCKED=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PROXY_HTTP_PORT/data?SN=X1")
+OTHER=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PROXY_HTTP_PORT/data?SN=X2")
+write_config ""
+sleep 3
+AFTER=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PROXY_HTTP_PORT/data?SN=X1")
+if [ "$BLOCKED" = "503" ] && [ "$OTHER" = "200" ] && [ "$AFTER" = "200" ]; then
+    log_info "  PASS: Config file rules reload live (blocked $BLOCKED, other $OTHER, after removal $AFTER)"
+else
+    log_error "  FAIL: Config reload: blocked $BLOCKED, other $OTHER, after removal $AFTER (want 503, 200, 200)"
+    exit 1
+fi
+if curl -s "http://127.0.0.1:$ADMIN_PORT/_rules" | grep -q '"include_uri"'; then
+    log_info "  PASS: /_rules lists the rules in force"
+else
+    log_error "  FAIL: /_rules does not list the rules"
     exit 1
 fi
 

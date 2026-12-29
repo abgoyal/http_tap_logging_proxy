@@ -134,6 +134,10 @@ type testProxyOptions struct {
 	autoCert          bool
 	includePathsRegex []string
 	excludePathsRegex []string
+	includeURIRegex   []string
+	excludeURIRegex   []string
+	blockURIRegex     []string
+	blockStatus       int
 	jsonlOnly         bool // only create JSONL writer (no SQLite) - useful for benchmarks
 }
 
@@ -194,6 +198,10 @@ func startTestProxyWithOptionsTB(tb testing.TB, opts testProxyOptions) *testProx
 		LogSQLite:         sqlitePath,
 		IncludePathsRegex: opts.includePathsRegex,
 		ExcludePathsRegex: opts.excludePathsRegex,
+		IncludeURIRegex:   opts.includeURIRegex,
+		ExcludeURIRegex:   opts.excludeURIRegex,
+		BlockURIRegex:     opts.blockURIRegex,
+		BlockStatus:       opts.blockStatus,
 	}
 
 	// Create global config

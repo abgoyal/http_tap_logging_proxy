@@ -87,6 +87,7 @@ func (m *httpTapService) Execute(args []string, r <-chan svc.ChangeRequest, chan
 				for _, p := range serviceProxies {
 					_ = p.Close()
 				}
+				stopConfigWatcher()
 				if serviceLogManager != nil {
 					serviceLogManager.Stop()
 				}
@@ -147,55 +148,8 @@ func installService() {
 		os.Exit(1)
 	}
 
-	// Build service arguments
-	var args []string
-	args = append(args, "--service", "run")
-
-	// Add proxy definitions
-	for _, pc := range cfg.Proxies {
-		var proxyParts []string
-		proxyParts = append(proxyParts, "name="+pc.Name)
-		if pc.ListenHTTP != "" {
-			proxyParts = append(proxyParts, "listen_http="+pc.ListenHTTP)
-		}
-		if pc.ListenHTTPS != "" {
-			proxyParts = append(proxyParts, "listen_https="+pc.ListenHTTPS)
-		}
-		proxyParts = append(proxyParts, "upstream="+pc.Upstream)
-		if pc.LogJSONL != "" {
-			proxyParts = append(proxyParts, "log_jsonl="+pc.LogJSONL)
-		}
-		if pc.LogSQLite != "" {
-			proxyParts = append(proxyParts, "log_sqlite="+pc.LogSQLite)
-		}
-		for _, pattern := range pc.IncludePathsRegex {
-			proxyParts = append(proxyParts, "include_path="+pattern)
-		}
-		for _, pattern := range pc.ExcludePathsRegex {
-			proxyParts = append(proxyParts, "exclude_path="+pattern)
-		}
-		args = append(args, "--proxy", strings.Join(proxyParts, ","))
-	}
-
-	// Global settings
-	if cfg.ListenAdmin != "" {
-		args = append(args, "--listen-admin", cfg.ListenAdmin)
-	}
-	if cfg.LogJSONL != "" {
-		args = append(args, "--log-jsonl", cfg.LogJSONL)
-	}
-	if cfg.LogSQLite != "" {
-		args = append(args, "--log-sqlite", cfg.LogSQLite)
-	}
-	if cfg.AutoCert {
-		args = append(args, "--auto-cert")
-	}
-	if cfg.CertFile != "" {
-		args = append(args, "--cert", cfg.CertFile)
-	}
-	if cfg.KeyFile != "" {
-		args = append(args, "--key", cfg.KeyFile)
-	}
+	// The service runs with the flags this install was given (service_args.go)
+	args := append([]string{"--service", "run"}, installArgs(os.Args[1:], "service", true, cfg.ConfigFile)...)
 
 	s, err = m.CreateService(serviceName, exePath, mgr.Config{
 		DisplayName: serviceDisplayName,
@@ -207,6 +161,16 @@ func installService() {
 		os.Exit(1)
 	}
 	defer s.Close()
+
+	// Restart after a crash: 5 s, 5 s, then 30 s; the count resets after a day without one.
+	err = s.SetRecoveryActions([]mgr.RecoveryAction{
+		{Type: mgr.ServiceRestart, Delay: 5 * time.Second},
+		{Type: mgr.ServiceRestart, Delay: 5 * time.Second},
+		{Type: mgr.ServiceRestart, Delay: 30 * time.Second},
+	}, 24*60*60)
+	if err != nil {
+		slog.Warn("could not set the service to restart after a failure", "error", err)
+	}
 
 	// Set up event logging
 	err = eventlog.InstallAsEventCreate(serviceName, eventlog.Error|eventlog.Warning|eventlog.Info)

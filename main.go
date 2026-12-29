@@ -36,6 +36,7 @@ import (
 	"regexp"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -74,16 +75,18 @@ func setupLogger(level string) {
 
 // ProxyConfig holds configuration for a single proxy instance
 type ProxyConfig struct {
-	Name              string           // Proxy name (used in logs, filenames)
-	ListenHTTP        string           // HTTP listen address
-	ListenHTTPS       string           // HTTPS listen address
-	Upstream          string           // Upstream URL
-	LogJSONL          string           // Per-proxy JSONL log path (overrides global)
-	LogSQLite         string           // Per-proxy SQLite log path (overrides global)
-	ExcludePathsRegex []string         // Paths to exclude from logging (regex)
-	IncludePathsRegex []string         // If set, only log paths matching these (regex)
-	excludePatterns   []*regexp.Regexp // compiled exclude patterns
-	includePatterns   []*regexp.Regexp // compiled include patterns
+	Name              string   // Proxy name (used in logs, filenames)
+	ListenHTTP        string   // HTTP listen address
+	ListenHTTPS       string   // HTTPS listen address
+	Upstream          string   // Upstream URL
+	LogJSONL          string   // Per-proxy JSONL log path (overrides global)
+	LogSQLite         string   // Per-proxy SQLite log path (overrides global)
+	ExcludePathsRegex []string // Paths to exclude from logging (regex)
+	IncludePathsRegex []string // If set, only log paths matching these (regex)
+	ExcludeURIRegex   []string // Path and query to exclude from logging (regex)
+	IncludeURIRegex   []string // If set (with IncludePathsRegex: either), only log path and query matching these
+	BlockURIRegex     []string // Path and query to answer with BlockStatus instead of forwarding (regex)
+	BlockStatus       int      // Status a blocked request gets (0: 503)
 }
 
 // Config holds global CLI parameters
@@ -108,6 +111,7 @@ type Config struct {
 	LogLevel           string
 	HealthPath         string
 	MetricsPath        string
+	ConfigFile         string // The file the config was read from (--config); its rules are applied again when it changes
 }
 
 // Proxy is the main HTTP tap proxy server
@@ -126,6 +130,7 @@ type Proxy struct {
 	mu            sync.Mutex
 	metrics       *ProxyMetrics
 	sseClient     *http.Client
+	rules         atomic.Pointer[filterRules] // replaced whole when the config file's rules change
 }
 
 // ProxyMetrics holds runtime metrics for the proxy
@@ -140,6 +145,7 @@ type ProxyMetrics struct {
 	UpstreamLatencySum atomic.Int64 // microseconds
 	UpstreamLatencyCnt atomic.Int64
 	LogErrorsTotal     atomic.Int64
+	RequestsBlocked    atomic.Int64
 	startTime          time.Time
 }
 
@@ -299,7 +305,7 @@ type TapTransport struct {
 	maxBodySize int64
 	metrics     *ProxyMetrics
 	routeName   string
-	shouldLog   func(path string) bool
+	shouldLog   func(r *http.Request) bool
 }
 
 // Global config (used only by main for verbose logging)
@@ -310,20 +316,9 @@ var proxyNameRegex = regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9_-]*$`)
 
 // NewProxy creates a new proxy instance with the given configuration
 func NewProxy(pc *ProxyConfig, globalCfg *Config, logManager *LogManager) (*Proxy, error) {
-	// Compile path exclusion patterns for this proxy
-	for _, pattern := range pc.ExcludePathsRegex {
-		re, err := regexp.Compile(pattern)
-		if err != nil {
-			return nil, fmt.Errorf("proxy %q: invalid exclude pattern %q: %w", pc.Name, pattern, err)
-		}
-		pc.excludePatterns = append(pc.excludePatterns, re)
-	}
-	for _, pattern := range pc.IncludePathsRegex {
-		re, err := regexp.Compile(pattern)
-		if err != nil {
-			return nil, fmt.Errorf("proxy %q: invalid include pattern %q: %w", pc.Name, pattern, err)
-		}
-		pc.includePatterns = append(pc.includePatterns, re)
+	rules, err := proxyRules(pc)
+	if err != nil {
+		return nil, err
 	}
 
 	// Parse upstream URL
@@ -350,6 +345,8 @@ func NewProxy(pc *ProxyConfig, globalCfg *Config, logManager *LogManager) (*Prox
 		},
 	}
 
+	p.setRules(rules, pc.BlockStatus)
+
 	// Create reverse proxy with this instance's logManager
 	proxy := p.createReverseProxy()
 
@@ -360,6 +357,15 @@ func NewProxy(pc *ProxyConfig, globalCfg *Config, logManager *LogManager) (*Prox
 		p.metrics.RequestsActive.Add(1)
 		defer p.metrics.RequestsActive.Add(-1)
 
+		// The request is judged by the rules in force now, all the way through, even if they are reloaded meanwhile.
+		rules := p.rules.Load()
+		r = r.WithContext(context.WithValue(r.Context(), rulesKey{}, rules))
+		if rules.blocked(r) {
+			p.metrics.RequestsBlocked.Add(1)
+			slog.Debug("request blocked", "proxy", p.name, "uri", requestURI(r))
+			w.WriteHeader(rules.blockStatus)
+			return
+		}
 		if isWebSocketUpgrade(r) {
 			p.handleWebSocket(w, r)
 			return
@@ -374,32 +380,22 @@ func NewProxy(pc *ProxyConfig, globalCfg *Config, logManager *LogManager) (*Prox
 	return p, nil
 }
 
-// shouldLogPath returns true if the path should be logged based on include/exclude patterns
-// Note: Our own health/metrics endpoints are handled before the proxy and never reach here
-func (p *Proxy) shouldLogPath(path string) bool {
-	// If include patterns are set, path must match at least one
-	if len(p.proxyCfg.includePatterns) > 0 {
-		matched := false
-		for _, re := range p.proxyCfg.includePatterns {
-			if re.MatchString(path) {
-				matched = true
-				break
-			}
-		}
-		if !matched {
-			return false
-		}
-	}
-
-	// Check exclude patterns
-	for _, re := range p.proxyCfg.excludePatterns {
-		if re.MatchString(path) {
-			return false
-		}
-	}
-
-	return true
+// setRules puts a new set of rules in force. A request already being handled keeps the set it arrived under.
+func (p *Proxy) setRules(rules []rule, blockStatus int) {
+	p.rules.Store(newFilterRules(rules, blockStatus))
 }
+
+// shouldLog reports whether the request is to be logged by the rules in force.
+// Note: Our own health/metrics endpoints are handled before the proxy and never reach here
+func (p *Proxy) shouldLog(r *http.Request) bool {
+	if rules, ok := r.Context().Value(rulesKey{}).(*filterRules); ok {
+		return rules.shouldLog(r) // the set the request arrived under
+	}
+	return p.rules.Load().shouldLog(r)
+}
+
+// rulesKey carries, in a request's context, the rules it arrived under.
+type rulesKey struct{}
 
 // Start begins listening on configured addresses. Returns when servers are ready.
 func (p *Proxy) Start() error {
@@ -691,6 +687,11 @@ func initProxies(c *Config) ([]*Proxy, *LogManager, *S3Uploader, error) {
 		}
 	}
 
+	if c.ConfigFile != "" {
+		activeConfig = newConfigWatcher(c, proxies, configPollInterval)
+		activeConfig.start()
+	}
+
 	return proxies, logManager, s3Uploader, nil
 }
 
@@ -707,6 +708,15 @@ func createAdminHandler(proxies []*Proxy, logManager *LogManager, startTime time
 			"version": Version,
 			"uptime":  time.Since(startTime).String(),
 			"proxies": len(proxies),
+		}
+		_ = json.NewEncoder(w).Encode(resp)
+	})
+
+	mux.HandleFunc("/_rules", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		resp := map[string]any{"proxies": rulesByProxy(proxies)}
+		if activeConfig != nil {
+			resp["config"] = activeConfig.status()
 		}
 		_ = json.NewEncoder(w).Encode(resp)
 	})
@@ -772,6 +782,12 @@ func createAdminHandler(proxies []*Proxy, logManager *LogManager, startTime time
 		_, _ = fmt.Fprintf(w, "# TYPE http_tap_proxy_log_errors_total counter\n")
 		for _, p := range proxies {
 			_, _ = fmt.Fprintf(w, "http_tap_proxy_log_errors_total{route=\"%s\"} %d\n", p.name, p.metrics.LogErrorsTotal.Load())
+		}
+
+		_, _ = fmt.Fprintf(w, "# HELP http_tap_proxy_requests_blocked_total Requests answered by a block rule, not forwarded\n")
+		_, _ = fmt.Fprintf(w, "# TYPE http_tap_proxy_requests_blocked_total counter\n")
+		for _, p := range proxies {
+			_, _ = fmt.Fprintf(w, "http_tap_proxy_requests_blocked_total{route=\"%s\"} %d\n", p.name, p.metrics.RequestsBlocked.Load())
 		}
 
 		_, _ = fmt.Fprintf(w, "# HELP http_tap_proxy_uptime_seconds Process uptime in seconds\n")
@@ -878,6 +894,8 @@ func main() {
 		_ = p.Close()
 	}
 
+	stopConfigWatcher()
+
 	// Stop log manager
 	logManager.Stop()
 
@@ -917,11 +935,7 @@ func parseProxyFlag(value string) (*ProxyConfig, error) {
 
 		switch k {
 		case "name":
-			// Validate name for Prometheus label safety and filename safety
-			if !proxyNameRegex.MatchString(v) {
-				return nil, fmt.Errorf("proxy name %q is invalid (must start with letter, only alphanumeric/underscore/hyphen allowed)", v)
-			}
-			pc.Name = v
+			pc.Name = v // checked by checkProxyConfig
 		case "listen_http":
 			pc.ListenHTTP = v
 		case "listen_https":
@@ -936,23 +950,47 @@ func parseProxyFlag(value string) (*ProxyConfig, error) {
 			pc.ExcludePathsRegex = append(pc.ExcludePathsRegex, v)
 		case "include_path":
 			pc.IncludePathsRegex = append(pc.IncludePathsRegex, v)
+		case "exclude_uri":
+			pc.ExcludeURIRegex = append(pc.ExcludeURIRegex, v)
+		case "include_uri":
+			pc.IncludeURIRegex = append(pc.IncludeURIRegex, v)
+		case "block_uri":
+			pc.BlockURIRegex = append(pc.BlockURIRegex, v)
+		case "block_status":
+			n, err := strconv.Atoi(v)
+			if err != nil || n < 100 || n > 599 {
+				return nil, fmt.Errorf("block_status %q is not an HTTP status", v)
+			}
+			pc.BlockStatus = n
 		default:
 			return nil, fmt.Errorf("unknown proxy config key %q", k)
 		}
 	}
 
-	// Validate required fields
+	if err := checkProxyConfig(pc); err != nil {
+		return nil, err
+	}
+	return pc, nil
+}
+
+// checkProxyConfig checks one proxy's own settings, from a flag or the config file.
+func checkProxyConfig(pc *ProxyConfig) error {
 	if pc.Name == "" {
-		return nil, fmt.Errorf("proxy config missing required 'name' field")
+		return fmt.Errorf("proxy config missing required 'name' field")
+	}
+	if !proxyNameRegex.MatchString(pc.Name) {
+		return fmt.Errorf("proxy name %q is invalid (must start with letter, only alphanumeric/underscore/hyphen allowed)", pc.Name)
 	}
 	if pc.Upstream == "" {
-		return nil, fmt.Errorf("proxy config %q missing required 'upstream' field", pc.Name)
+		return fmt.Errorf("proxy config %q missing required 'upstream' field", pc.Name)
 	}
 	if pc.ListenHTTP == "" && pc.ListenHTTPS == "" {
-		return nil, fmt.Errorf("proxy config %q must have at least one of 'listen_http' or 'listen_https'", pc.Name)
+		return fmt.Errorf("proxy config %q must have at least one of 'listen_http' or 'listen_https'", pc.Name)
 	}
-
-	return pc, nil
+	if pc.BlockStatus != 0 && (pc.BlockStatus < 100 || pc.BlockStatus > 599) {
+		return fmt.Errorf("proxy %q: block_status %d is not an HTTP status", pc.Name, pc.BlockStatus)
+	}
+	return nil
 }
 
 func parseFlags() *Config {
@@ -992,8 +1030,13 @@ func parseFlags() *Config {
 	// Health and metrics endpoints
 	flag.StringVar(&cfg.HealthPath, "health-path", "/_health", "Path for health check endpoint")
 	flag.StringVar(&cfg.MetricsPath, "metrics-path", "/_metrics", "Path for Prometheus metrics endpoint")
+	flag.StringVar(&cfg.ConfigFile, "config", "", "YAML config file, in place of the other flags; its rules are applied again whenever it changes")
 
 	flag.Parse()
+
+	if cfg.ConfigFile != "" {
+		return configFromFile(cfg)
+	}
 
 	// Parse proxy definitions
 	for _, p := range proxies {
@@ -1005,60 +1048,10 @@ func parseFlags() *Config {
 		cfg.Proxies = append(cfg.Proxies, *pc)
 	}
 
-	// Validate we have at least one proxy
-	if len(cfg.Proxies) == 0 && cfg.ServiceCmd == "" && !cfg.PrintSystemd {
-		slog.Error("at least one --proxy is required")
-		os.Exit(1)
-	}
-
-	// Validate proxy count limit
-	const maxProxies = 10
-	if len(cfg.Proxies) > maxProxies {
-		slog.Error("too many proxies", "count", len(cfg.Proxies), "max", maxProxies)
-		os.Exit(1)
-	}
-
-	// Validate no duplicate proxy names
-	seenNames := make(map[string]bool)
-	for _, p := range cfg.Proxies {
-		if seenNames[p.Name] {
-			slog.Error("duplicate proxy name", "name", p.Name)
-			os.Exit(1)
-		}
-		seenNames[p.Name] = true
-	}
-
-	// Validate no duplicate listen addresses (port conflicts)
-	seenAddrs := make(map[string]string) // addr -> proxy name
-	for _, p := range cfg.Proxies {
-		if p.ListenHTTP != "" {
-			if existing, ok := seenAddrs[p.ListenHTTP]; ok {
-				slog.Error("port conflict", "proxy1", existing, "proxy2", p.Name, "addr", p.ListenHTTP)
-				os.Exit(1)
-			}
-			seenAddrs[p.ListenHTTP] = p.Name
-		}
-		if p.ListenHTTPS != "" {
-			if existing, ok := seenAddrs[p.ListenHTTPS]; ok {
-				slog.Error("port conflict", "proxy1", existing, "proxy2", p.Name, "addr", p.ListenHTTPS)
-				os.Exit(1)
-			}
-			seenAddrs[p.ListenHTTPS] = p.Name
-		}
-	}
-
-	// Validate we have at least one log destination
-	if cfg.LogJSONL == "" && cfg.LogSQLite == "" && cfg.ServiceCmd == "" && !cfg.PrintSystemd {
-		// Check if any proxy has per-proxy log config
-		hasLogConfig := false
-		for _, p := range cfg.Proxies {
-			if p.LogJSONL != "" || p.LogSQLite != "" {
-				hasLogConfig = true
-				break
-			}
-		}
-		if !hasLogConfig {
-			slog.Error("at least one of --log-jsonl or --log-sqlite is required (global or per-proxy)")
+	// A service command or a unit file may come without proxies (--service stop); proxies given are checked.
+	if len(cfg.Proxies) > 0 || (cfg.ServiceCmd == "" && !cfg.PrintSystemd) {
+		if err := validateConfig(cfg); err != nil {
+			slog.Error("invalid configuration", "error", err)
 			os.Exit(1)
 		}
 	}
@@ -1084,6 +1077,72 @@ func parseFlags() *Config {
 	}
 
 	return cfg
+}
+
+// configFromFile is the config --config names. Only flags that are about running it may come with it, so there is
+// never a question of which of two settings is in force.
+func configFromFile(flags *Config) *Config {
+	allowed := map[string]bool{"config": true, "service": true, "print-systemd": true, "log-level": true}
+	var extra []string
+	logLevelSet := false
+	flag.Visit(func(f *flag.Flag) {
+		logLevelSet = logLevelSet || f.Name == "log-level"
+		if !allowed[f.Name] {
+			extra = append(extra, "--"+f.Name)
+		}
+	})
+	if len(extra) > 0 {
+		slog.Error("with --config, put these in the config file instead", "flags", strings.Join(extra, " "))
+		os.Exit(1)
+	}
+	path, err := filepath.Abs(flags.ConfigFile)
+	if err == nil {
+		flags.ConfigFile = path
+	}
+	c, err := loadConfigFile(flags.ConfigFile)
+	if err != nil {
+		slog.Error("invalid config file", "file", flags.ConfigFile, "error", err)
+		os.Exit(1)
+	}
+	c.ServiceCmd, c.PrintSystemd = flags.ServiceCmd, flags.PrintSystemd
+	if logLevelSet {
+		c.LogLevel = flags.LogLevel
+	}
+	return c
+}
+
+// validateConfig checks what a set of proxies needs to run, wherever it was read from.
+func validateConfig(c *Config) error {
+	if len(c.Proxies) == 0 {
+		return errors.New("at least one proxy is required")
+	}
+	const maxProxies = 10
+	if len(c.Proxies) > maxProxies {
+		return fmt.Errorf("too many proxies: %d (at most %d)", len(c.Proxies), maxProxies)
+	}
+	seenNames := make(map[string]bool)
+	seenAddrs := make(map[string]string) // addr -> proxy name
+	hasLogConfig := c.LogJSONL != "" || c.LogSQLite != ""
+	for _, p := range c.Proxies {
+		if seenNames[p.Name] {
+			return fmt.Errorf("duplicate proxy name %q", p.Name)
+		}
+		seenNames[p.Name] = true
+		for _, addr := range []string{p.ListenHTTP, p.ListenHTTPS} {
+			if addr == "" {
+				continue
+			}
+			if existing, ok := seenAddrs[addr]; ok {
+				return fmt.Errorf("proxies %q and %q both listen on %s", existing, p.Name, addr)
+			}
+			seenAddrs[addr] = p.Name
+		}
+		hasLogConfig = hasLogConfig || p.LogJSONL != "" || p.LogSQLite != ""
+	}
+	if !hasLogConfig {
+		return errors.New("a JSONL or SQLite log is required (global or per proxy)")
+	}
+	return nil
 }
 
 func parseSize(s string) (int64, error) {
@@ -2381,7 +2440,7 @@ func (lm *LogManager) Stop() {
 
 // ==================== Tap Transport ====================
 
-func newTapTransport(maxBodySize int64, logManager *LogManager, metrics *ProxyMetrics, insecureSkipVerify bool, routeName string, shouldLog func(string) bool) *TapTransport {
+func newTapTransport(maxBodySize int64, logManager *LogManager, metrics *ProxyMetrics, insecureSkipVerify bool, routeName string, shouldLog func(*http.Request) bool) *TapTransport {
 	return &TapTransport{
 		transport: &http.Transport{
 			Proxy: http.ProxyFromEnvironment,
@@ -2500,7 +2559,7 @@ func (tt *TapTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	startTime := time.Now()
 
 	// Check if we should log this path
-	shouldLog := tt.shouldLog == nil || tt.shouldLog(req.URL.Path)
+	shouldLog := tt.shouldLog == nil || tt.shouldLog(req)
 
 	// Extract correlation ID from common headers
 	correlationID := req.Header.Get("X-Request-ID")
@@ -2675,7 +2734,7 @@ func cloneHeaders(h http.Header) map[string][]string {
 func (p *Proxy) createReverseProxy() *httputil.ReverseProxy {
 	proxy := &httputil.ReverseProxy{
 		// Use our tap transport
-		Transport: newTapTransport(p.globalCfg.MaxBodySize, p.logManager, p.metrics, p.globalCfg.InsecureSkipVerify, p.name, p.shouldLogPath),
+		Transport: newTapTransport(p.globalCfg.MaxBodySize, p.logManager, p.metrics, p.globalCfg.InsecureSkipVerify, p.name, p.shouldLog),
 
 		// Rewrite modifies the request (replaces deprecated Director)
 		Rewrite: func(pr *httputil.ProxyRequest) {
@@ -2721,7 +2780,7 @@ func (p *Proxy) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	p.metrics.WebSocketConns.Add(1)
 	defer p.metrics.WebSocketConns.Add(-1)
 
-	shouldLog := p.shouldLogPath(r.URL.Path)
+	shouldLog := p.shouldLog(r)
 
 	// Connect to upstream
 	upstreamScheme := "ws"
@@ -3074,7 +3133,7 @@ func (p *Proxy) handleSSE(w http.ResponseWriter, r *http.Request) {
 	p.metrics.SSEConns.Add(1)
 	defer p.metrics.SSEConns.Add(-1)
 
-	shouldLog := p.shouldLogPath(r.URL.Path)
+	shouldLog := p.shouldLog(r)
 
 	// Create upstream request with context for cancellation propagation
 	ctx := r.Context()
@@ -3282,57 +3341,8 @@ WantedBy=multi-user.target
 		exe = "/usr/local/bin/http-tap-proxy"
 	}
 
-	// Build command with current flags
-	args := []string{exe}
-
-	// Add proxy definitions
-	for _, pc := range cfg.Proxies {
-		var proxyParts []string
-		proxyParts = append(proxyParts, "name="+pc.Name)
-		if pc.ListenHTTP != "" {
-			proxyParts = append(proxyParts, "listen_http="+pc.ListenHTTP)
-		}
-		if pc.ListenHTTPS != "" {
-			proxyParts = append(proxyParts, "listen_https="+pc.ListenHTTPS)
-		}
-		proxyParts = append(proxyParts, "upstream="+pc.Upstream)
-		if pc.LogJSONL != "" {
-			proxyParts = append(proxyParts, "log_jsonl="+pc.LogJSONL)
-		}
-		if pc.LogSQLite != "" {
-			proxyParts = append(proxyParts, "log_sqlite="+pc.LogSQLite)
-		}
-		for _, pattern := range pc.IncludePathsRegex {
-			proxyParts = append(proxyParts, "include_path="+pattern)
-		}
-		for _, pattern := range pc.ExcludePathsRegex {
-			proxyParts = append(proxyParts, "exclude_path="+pattern)
-		}
-		args = append(args, "--proxy", strings.Join(proxyParts, ","))
-	}
-
-	// Global settings
-	if cfg.ListenAdmin != "" {
-		args = append(args, "--listen-admin", cfg.ListenAdmin)
-	}
-	if cfg.LogJSONL != "" {
-		args = append(args, "--log-jsonl", cfg.LogJSONL)
-	}
-	if cfg.LogSQLite != "" {
-		args = append(args, "--log-sqlite", cfg.LogSQLite)
-	}
-	if cfg.AutoCert {
-		args = append(args, "--auto-cert")
-	}
-	if cfg.CertFile != "" {
-		args = append(args, "--cert", cfg.CertFile)
-	}
-	if cfg.KeyFile != "" {
-		args = append(args, "--key", cfg.KeyFile)
-	}
-
-	cmdLine := strings.Join(args, " ")
-	fmt.Printf(unit, cmdLine)
+	// ExecStart runs it with the flags given here
+	fmt.Printf(unit, systemdExecStart(exe, os.Args[1:], cfg.ConfigFile))
 }
 
 func handleServiceCommand(cmd string) {
