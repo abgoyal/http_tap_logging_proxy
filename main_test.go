@@ -2152,3 +2152,17 @@ func TestParseProxyFlag_RequiredFields(t *testing.T) {
 		})
 	}
 }
+
+// A release build reports its tag; any other build says what it is rather than a made-up number.
+func TestBuildVersion(t *testing.T) {
+	saved := Version
+	defer func() { Version = saved }()
+	Version = "v1.2.3"
+	if got := buildVersion(); got != "v1.2.3" {
+		t.Errorf("with Version set: %q", got)
+	}
+	Version = ""
+	if got := buildVersion(); got == "" || got == "1.0.0" {
+		t.Errorf("without Version: %q", got)
+	}
+}

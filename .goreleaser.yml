@@ -18,7 +18,7 @@ builds:
         goarch: arm64
     main: ./
     ldflags:
-      - -s -w
+      - -s -w -X main.Version={{ .Tag }}
 
 archives:
   - id: http-tap-proxy-archive

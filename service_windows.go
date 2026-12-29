@@ -61,7 +61,7 @@ func (m *httpTapService) Execute(args []string, r <-chan svc.ChangeRequest, chan
 		slog.Info("admin server listening", "addr", serviceAdminListener.Addr().String())
 	}
 
-	slog.Info("HTTP Tap Proxy started as Windows service", "version", Version)
+	slog.Info("HTTP Tap Proxy started as Windows service", "version", buildVersion())
 	for _, p := range serviceProxies {
 		slog.Info("proxy started", "name", p.name, "upstream", p.proxyCfg.Upstream)
 	}

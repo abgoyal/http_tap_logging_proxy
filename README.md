@@ -156,6 +156,7 @@ Write patterns in single quotes: YAML then keeps every backslash as it is, and o
 | `--retention` | `10` | Number of rotated files to keep; -1 for unlimited (when S3 not configured) |
 | `--max-body-size` | `100MB` | Max request/response body to capture |
 | `--config` | | YAML config file, in place of the other flags (see Config File) |
+| `--version` | | Print the version (the release tag) and exit |
 | `--check` | | Check the configuration without starting, and exit: 0 if it would run (see Config File) |
 
 ### TLS
@@ -275,7 +276,7 @@ When `--listen-admin` is configured:
 
 **Health check** (`/_health`):
 ```json
-{"status": "healthy", "version": "1.0.0", "uptime": "1h30m", "proxies": 2}
+{"status": "healthy", "version": "v0.0.8", "uptime": "1h30m", "proxies": 2}
 ```
 
 **Rules** (`/_rules`): the rules in force per proxy and, with `--config`, the file's state: when its rules were last applied, whether a change waits for a restart, and why the newest version was refused, if it was:

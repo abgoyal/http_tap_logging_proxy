@@ -35,6 +35,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"runtime/debug"
 	"sort"
 	"strconv"
 	"strings"
@@ -51,8 +52,20 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-// Version information
-const Version = "1.0.0"
+// Version is the release this binary was built from: the release build sets it (-X main.Version=<tag>). A plain
+// go build or go install falls back to what the Go toolchain recorded (see buildVersion).
+var Version = ""
+
+// buildVersion is Version, or the module version go install recorded, or "dev" for a build from a checkout.
+func buildVersion() string {
+	if Version != "" {
+		return Version
+	}
+	if info, ok := debug.ReadBuildInfo(); ok && info.Main.Version != "" && info.Main.Version != "(devel)" {
+		return info.Main.Version
+	}
+	return "dev"
+}
 
 // setupLogger configures the global slog logger based on the log level
 func setupLogger(level string) {
@@ -706,7 +719,7 @@ func createAdminHandler(proxies []*Proxy, logManager *LogManager, startTime time
 		w.WriteHeader(http.StatusOK)
 		resp := map[string]any{
 			"status":  "healthy",
-			"version": Version,
+			"version": buildVersion(),
 			"uptime":  time.Since(startTime).String(),
 			"proxies": len(proxies),
 		}
@@ -865,7 +878,7 @@ func main() {
 	}
 
 	// Print startup info
-	slog.Info("HTTP Tap Proxy started", "version", Version)
+	slog.Info("HTTP Tap Proxy started", "version", buildVersion())
 	for _, p := range proxies {
 		slog.Info("proxy configured", "name", p.name, "upstream", p.proxyCfg.Upstream)
 		if p.proxyCfg.ListenHTTP != "" {
@@ -1045,10 +1058,16 @@ func parseFlags() *Config {
 	// Health and metrics endpoints
 	flag.StringVar(&cfg.HealthPath, "health-path", "/_health", "Path for health check endpoint")
 	flag.StringVar(&cfg.MetricsPath, "metrics-path", "/_metrics", "Path for Prometheus metrics endpoint")
+	showVersion := flag.Bool("version", false, "Print the version and exit")
 	flag.BoolVar(&cfg.Check, "check", false, "Check the configuration (with --config: the file) without starting, and exit: 0 if it would run")
 	flag.StringVar(&cfg.ConfigFile, "config", "", "YAML config file, in place of the other flags; its rules are applied again whenever it changes")
 
 	flag.Parse()
+
+	if *showVersion {
+		fmt.Println(buildVersion())
+		os.Exit(0)
+	}
 
 	if cfg.ConfigFile != "" {
 		return configFromFile(cfg)
